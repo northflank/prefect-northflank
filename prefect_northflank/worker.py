@@ -477,7 +477,7 @@ class NorthflankWorker(
         run_id = None
 
         try:
-            async with NorthflankClient(api_token, base_url) as client:
+            async with NorthflankClient(api_token, base_url, logger=logger) as client:
                 short_id = str(flow_run.id).split("-")[0]
                 job_name = f"pf-{flow_run.name}-{short_id}"
                 logger.info(f"Creating Northflank job: {job_name}")

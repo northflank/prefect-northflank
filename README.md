@@ -167,6 +167,19 @@ and their job configuration mappings, or create a new pool after upgrading the
 worker package. Deployment job variables require matching entries in the pool's
 base job template.
 
+### Transient API Failures
+
+Creating a flow run's job and starting its run are retried when the Northflank API
+answers with a rate limit, a timeout or a server error (408, 425, 429, 5xx), or the
+connection fails. Starting a run also retries 404: right after a job is created, the API
+can briefly answer "Could not find job". The worker tries five times, waiting 2, 4, 8 and
+16 seconds in between, and logs each retry to the flow run.
+
+A retry never duplicates work. If an earlier attempt created the job but its answer was
+lost, the worker finds the job by its name. Before starting a run again, it checks the job
+for a run an earlier attempt started and adopts it. Other client errors, such as a missing
+project or an invalid request, fail at once.
+
 ### Environment Variables
 
 The worker automatically injects Prefect environment variables into job containers:

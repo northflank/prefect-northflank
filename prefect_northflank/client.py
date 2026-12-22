@@ -1,19 +1,43 @@
 import asyncio
-from typing import Any, Dict, Optional
+import logging
+from typing import Any, Dict, Optional, Union
 
 import httpx
 
 from .schemas import JobCreationRequest  # type: ignore
 
+# Answers worth another try when creating a job or starting its run: rate limits, timeouts and
+# server errors. Starting a run also retries 404: right after a job is created, the API can still
+# answer "Could not find job" for a moment.
+RETRYABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
+
 
 class NorthflankClient:
     """
     Async HTTP client for interacting with the Northflank API.
+
+    Creating a job and starting its run are retried on transient failures (see
+    RETRYABLE_STATUS, network errors), with exponential backoff: ``max_attempts`` tries,
+    waiting ``backoff_seconds`` and doubling up to ``max_backoff_seconds`` between them.
+    Neither retry duplicates work: a job the first attempt created is found by its name,
+    and a run an earlier attempt started is adopted instead of starting another.
     """
 
-    def __init__(self, api_token: str, base_url: str = "https://api.northflank.com"):
+    def __init__(
+        self,
+        api_token: str,
+        base_url: str = "https://api.northflank.com",
+        max_attempts: int = 5,
+        backoff_seconds: float = 2.0,
+        max_backoff_seconds: float = 30.0,
+        logger: Optional[Union[logging.Logger, logging.LoggerAdapter]] = None,
+    ):
         self.api_token = api_token
         self.base_url = base_url
+        self.max_attempts = max(1, max_attempts)
+        self.backoff_seconds = backoff_seconds
+        self.max_backoff_seconds = max_backoff_seconds
+        self.logger = logger or logging.getLogger(__name__)
         self._client: Optional[httpx.AsyncClient] = None
 
     @property
@@ -81,13 +105,30 @@ class NorthflankClient:
         job_request.validate_deployment()
 
         job_data = job_request.to_api_dict()
+        what = f"creating job {job_request.name}"
 
-        response = await self.client.post(
-            f"/v1/projects/{project_id}/jobs", json=job_data
-        )
-        self._handle_error_response(response)
-        result = response.json()
-        return result["data"]["id"]
+        for attempt in range(1, self.max_attempts + 1):
+            try:
+                response = await self.client.post(
+                    f"/v1/projects/{project_id}/jobs", json=job_data
+                )
+            except httpx.TransportError as error:
+                await self._retry_or_raise(attempt, what, error)
+                continue
+            if response.is_success:
+                return response.json()["data"]["id"]
+            if response.status_code == 409 and attempt > 1 and job_request.name:
+                # An earlier attempt created the job before its answer got lost.
+                existing = await self._find_job_id(project_id, job_request.name)
+                if existing:
+                    self.logger.info(
+                        f"Job {existing} was created by an earlier attempt; using it"
+                    )
+                    return existing
+            if response.status_code not in RETRYABLE_STATUS:
+                self._handle_error_response(response)
+            await self._retry_or_raise(attempt, what, response)
+        raise AssertionError("unreachable: the last attempt returns or raises")
 
     async def start_job_run(
         self,
@@ -104,13 +145,76 @@ class NorthflankClient:
         run_data: Dict[str, Any] = {}
         if runtime_env_overrides:
             run_data["runtimeEnvironment"] = runtime_env_overrides
+        what = f"starting a run of job {job_id}"
 
-        response = await self.client.post(
-            f"/v1/projects/{project_id}/jobs/{job_id}/runs", json=run_data
+        for attempt in range(1, self.max_attempts + 1):
+            if attempt > 1:
+                # A failed answer (a 5xx, a timeout) doesn't prove the run didn't start: adopt
+                # one an earlier attempt started rather than run the flow twice.
+                existing = await self._find_run_id(project_id, job_id)
+                if existing:
+                    self.logger.info(
+                        f"Run {existing} of job {job_id} was started by an earlier attempt; using it"
+                    )
+                    return existing
+            try:
+                response = await self.client.post(
+                    f"/v1/projects/{project_id}/jobs/{job_id}/runs", json=run_data
+                )
+            except httpx.TransportError as error:
+                await self._retry_or_raise(attempt, what, error)
+                continue
+            if response.is_success:
+                return response.json()["data"]["id"]
+            # 404 here is the job not visible yet, right after its creation.
+            if response.status_code != 404 and response.status_code not in RETRYABLE_STATUS:
+                self._handle_error_response(response)
+            await self._retry_or_raise(attempt, what, response)
+        raise AssertionError("unreachable: the last attempt returns or raises")
+
+    async def _retry_or_raise(
+        self,
+        attempt: int,
+        what: str,
+        failure: Union[httpx.Response, httpx.TransportError],
+    ) -> None:
+        """After a transient failure: raise it on the last attempt, else wait and log."""
+        if attempt >= self.max_attempts:
+            if isinstance(failure, httpx.Response):
+                self._handle_error_response(failure)
+            raise failure
+        delay = min(self.backoff_seconds * 2 ** (attempt - 1), self.max_backoff_seconds)
+        said = (
+            f"HTTP {failure.status_code}"
+            if isinstance(failure, httpx.Response)
+            else type(failure).__name__
         )
-        self._handle_error_response(response)
-        result = response.json()
-        return result["data"]["id"]
+        self.logger.warning(
+            f"Northflank answered {said} {what}; retrying in {delay:g}s "
+            f"(attempt {attempt + 1} of {self.max_attempts})"
+        )
+        await asyncio.sleep(delay)
+
+    async def _find_job_id(self, project_id: str, job_name: str) -> Optional[str]:
+        """The id of an existing job by its name (Northflank derives the id from it), or None."""
+        try:
+            response = await self.client.get(f"/v1/projects/{project_id}/jobs/{job_name}")
+        except httpx.TransportError:
+            return None
+        if not response.is_success:
+            return None
+        return (response.json().get("data") or {}).get("id")
+
+    async def _find_run_id(self, project_id: str, job_id: str) -> Optional[str]:
+        """The id of a run the job already has, or None (also when the job isn't visible yet)."""
+        try:
+            response = await self.client.get(f"/v1/projects/{project_id}/jobs/{job_id}/runs")
+        except httpx.TransportError:
+            return None
+        if not response.is_success:
+            return None
+        runs = (response.json().get("data") or {}).get("runs") or []
+        return runs[0].get("id") if runs else None
 
     async def get_job_run_status(
         self, project_id: str, job_id: str, run_id: str
